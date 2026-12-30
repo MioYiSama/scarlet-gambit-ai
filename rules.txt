@@ -1,0 +1,385 @@
+# Scarlet Gambit
+
+> Scarlet Gambit (Chinese: 红藤秘弈 / *Silvernia* `Balatro` minigame) is a roguelike poker deck-builder where players play and discard 1–5 cards from a 52-card Scarlet Vine Deck to reach escalating round target scores, buying Informants, Wax Seals, and Lager Shandies at Table Service between rounds. This file is the complete, rigorous English rules specification grounded in both the game's decompiled Lua 5.4 scripts (`lua/README.md` and `lua/logic/*.lua`) and the verified wiki data tables (`src/data/*.json`).
+
+Canonical English wiki: `https://scarlet-gambit-wiki.pages.dev/en/` (default Chinese wiki at `https://scarlet-gambit-wiki.pages.dev/`).
+
+Authoritative source precedence: Where UI localization tooltips or simplified wiki summaries differ from the game's Lua implementation (`lc_B_HandRecognizer.lua`, `lc_B_ScoreCalculator.lua`, `lc_B_GameManager.lua`, `lc_B_GameController.lua`, `lc_B_Poker.lua`, and individual Joker/Tarot/PlayerEffect classes), this document states the exact Lua runtime behavior and flags the discrepancy explicitly. Data-table values (prices, rarities, GoalPoints, deck definitions, shop drop weights, Edition weights, and Fate tag probabilities) come from `src/data/*.json`, `P_BalatroShopTable`, `P_BalatroShopDropTable`, `cs_balatro.proto`, and `SM_Balatro_ClientProto.luac` (exported `P_Balatro*` / `C_Balatro*` tables override Lua fallback `SMC_Common_Balatro.GameConstants` at runtime via `SM_Common_Balatro:LoadFromExcel`).
+
+Terminology mapping (UI English ↔ Lua internal identifier ↔ Chinese): **Chips** (`Chips`/`Score`, 传闻), **Integrity** (`Mult`/`Rate`, 可信度), **Insider Info** (`CurrentMoney`/`gold`, 秘密线索), **Informant** (`Joker`, 知情者), **Wax Seal** (`Tarot`, 火漆印章), **Lager Shandy** (`Planet`, 拉格汽水), **Insignia** (`Buff`/`BuffType`, 印记, max 1 per card), **Chaos** (`StoneCard`, 混沌), **Morph** (`WildCard`, 形变), **Sacrifice** (`GlassCard`, 献身), **Lurk** (`SteelCard`, 蛰伏), **Bind** (`GoldCard`, 挟持), **Opportune Chance** (`LuckyCard`, 契机), **Seize** (`BonusCard`, 劫夺), **Bellow** (`MultCard`, 重啸), **Edition** (`Foil`/`Holographic`/`Polychrome`/`Negative`, 附带词条: `Fear`/`Cunning`/`Delight`/`Fervour`), **Fate** (`IsEternal`, 宿命), **Table Service** (`Shop`, 桌边服务), **Scarlet Finale** (`Hell`/`Nightmare` mode, 红藤尽头).
+
+## Core Objective & Run Structure
+
+- **Objective**: Clear every regular round in the chosen Dungeon and Difficulty tier by accumulating `TotalScore >= TargetScore` before losing. On Difficulty tiers with a Scarlet Finale (`hell_start_round > 0`), clearing round `hell_start_round - 1` completes the regular run (triggering the Finale gateway where players may settle or continue through round `round_count`).
+- **Base run parameters** (Excel-loaded live values; Lua fallback defaults in `SMC_Common_Balatro.GameConstants` noted separately where overridden):
+  - **Starting deck size**: `52` cards (`PokerSuitCount = 4` × `PokerNumberCount = 13`).
+  - **Starting Insider Info**: `4` (`14` for Red Rose / *Lone Thorn*; Lua fallback `InitialMoney = 400` is overridden by config).
+  - **Hand size (`HandLimit`)**: `8` cards, recalculated as `max(1, base + PlayerEffect + Σ Jokers + Σ LevelEffects)`.
+  - **Plays per round (`HandsRemaining`)**: `4`, recalculated as `max(0, base + PlayerEffect + Σ Jokers + Σ LevelEffects)`.
+  - **Discards per round (`DiscardsRemaining`)**: `4` in live rules (`-1` on Tiers VII–VIII via the `BlueNotes` level effect; Lua fallback `InitialDiscards = 3` is overridden by config), clamped at `>= 0`.
+  - **Informant slots (`MaxJokerSlots`)**: `5`, plus `PlayerEffect` modifier, plus `+1` (`NegativeSlot`) for each owned Informant with the `Fervour` (`Negative`) edition.
+  - **Consumable / Wax Seal slots (`MaxConsumableSlots`)**: `2` (shared by Wax Seals and Spectral cards; Lager Shandies go to `PendingPlanets` and occupy no slot).
+  - **Play / Discard selection size**: `1` to `5` cards per action.
+  - **Starting hand levels**: Level `1` for all 9 poker hands.
+- **Per-round turn loop** (`GameController:LeaveShop` → `PlayHand`/`DiscardCards` → `EndRound`):
+  1. **Round start**: Reset `TotalScore` to `0`, record `MoneyAtBlindStart = CurrentMoney` and `MoneyAtBlindPlaySell = 0`, execute `PlayerEffect:OnRoundStart` and each Informant's `OnRoundStart` (e.g., *Chaos Summoner* adds 1 Chaos card to the deck), recalculate `HandLimit`, refill `HandsRemaining` and `DiscardsRemaining`, deterministically shuffle `DeckCards`, and draw up to `HandLimit`.
+  2. **Player actions** (while `BlindState == PLAYING`):
+     - **Use Wax Seal (`UseConsumable`)**: Consumes a held consumable immediately (or on valid selected hand cards meeting `[MinumSelectedCardIndices, MaximumSelectedCardIndices]` when `min > 0`). Only removes the slot and fires `OnItemUsed` on all Informants if `Use()` returns `true`. Does not consume a Play or Discard.
+     - **Reorder Informants / Hand / Consumables**: Freely rearrange owned Informants left-to-right at any time (order affects `Setup`, `CardModify`, `PerCard`, `PerHeld`, `PerJoker`, and `AfterScore`).
+     - **Sell Informant / Wax Seal**: Grants sell value in Insider Info (blocked for Informants with `Fate` / `IsEternal == true`). Triggers `OnRemoveFromHand` on the sold Informant and `OnSomethingSell` on remaining Informants.
+     - **Discard (`DiscardCards`)**: Moves `1–5` selected cards from `HandCards` to `DiscardPile`, increments `TotalCardsDiscarded`, decrements `DiscardsRemaining`, **refills hand (`RefillHand`) FIRST**, and **THEN** triggers `OnDiscard` Informants with the discarded cards.
+     - **Play (`PlayHand` → `PlayCards`)**: Evaluates and scores `1–5` selected cards via the 9-phase scoring pipeline, records the hand type in `PlayedHands` and any card Editions in `EditionCards`, **floors** the final hand score (`math.floor(score)`), updates `MaxHandScore`, adds `score` to `TotalScore`, moves played cards to `PlayedCards`, increments `TotalCardsPlayed`, and decrements `HandsRemaining`.
+  3. **Round resolution** (`GameController:PlayHand`):
+     - **Win**: `TotalScore >= TargetScore`. Proceed to `EndRound` (settle `Bind`/`GoldCard` hand buffs, return cards to `DeckCards` while moving `IsBroken` cards permanently to `DestructCards`, trigger `OnRoundEnd`, freeze reward context, advance `CurrentRound` and `TargetScore`).
+     - **Lose**: Not won, AND (`HandsRemaining <= 0` **OR** `DeckCards + HandCards <= 0`). Running out of cards across both draw pile and hand triggers an immediate loss even with Plays left.
+     - **Continue**: Otherwise, `RefillHand()` draws back up to `HandLimit` (no mid-round reshuffle of `DiscardPile`).
+- **Deterministic PRNG & shuffle**: `lc_B_LCGRandom` uses `(1103515245 * seed + 12345) % 2147483647`. In live play, `GameManager.BaseSeed` is supplied by the server via `SC_BALATRO_START_RSP` (`BalatroRunInfo.seed`, `uint32`); the server's entropy source for generating that seed is not visible in client files. Constructing `lc_B_LCGRandom` directly without a seed falls back to `os.time()`. Each round's Fisher–Yates shuffle builds a round seed `(BaseSeed * 2654435761 + CurrentRound) % 2147483647`.
+- **Sorting (`GameManager:SortHandCards`)**:
+  - **Rank priority** (default): Rank weight descending (`A=14`, `K=13`…`2=2`; missing rank `0`), then Suit ascending (`1..4`), then `BuffType` descending, then `Edition` descending.
+  - **Suit priority**: Suit ascending (`1..4`), then Rank weight descending, then `BuffType` descending, then `Edition` descending.
+
+## Deck, Suits, Ranks & Card Properties
+
+- **Four suits** (verified against Lua `EBalatroPorkerSuit`, `SuitJoker`, and `SuitTarot`):
+  - **Rose** (`rose` ↔ Lua `Hearts` ↔ *Bloodrose Crown* / `LustJoker` ↔ *Verdant Growth* / `TheSun`)
+  - **Feather** (`feather` ↔ Lua `Clubs` ↔ *Windswept Crown* / `GluttonyJoker` ↔ *Spout Wings* / `TheMoon`)
+  - **Snowflake** (`snowflake` ↔ Lua `Diamonds` ↔ *Frost Crown* / `GreedJoker` ↔ *Frost Over* / `TheStar`)
+  - **Moon** (`moon` ↔ Lua `Spades` ↔ *Crescent Crown* / `WrathJoker` ↔ *Moonlight Fervour* / `TheWorld`)
+  - **Alliance** (*BlurredJoker*, #20) suit groups: **Rose + Moon** (`Hearts + Spades`) form Group 1; **Snowflake + Feather** (`Diamonds + Clubs`) form Group 2 (intentionally not red/black).
+- **Ranks & base Chip values** (Lua stores `A` as `Number = 1`, `2–10` as `2–10`, `J=11`, `Q=12`, `K=13`):
+  - **Ace (`A`)**: `11` Chips. Counts as **odd** (`1`). Acts as `1` (low) or `14` (high) in Straights, and is highest in High Card. **Not** a face card natively.
+  - **Face cards (`J`, `Q`, `K`)**: `10` Chips each. Neither odd nor even. Count as **face cards** natively (`11 <= Number <= 13`).
+  - **Number cards (`2`–`10`)**: Face value in Chips (`2` through `10`).
+  - **Odd ranks**: `A (1), 3, 5, 7, 9`.
+  - **Even ranks**: `2, 4, 6, 8, 10`.
+- **Card modification slots**:
+  - **Insignia slot (`BuffType`)**: Each card holds **at most 1 Insignia**. Applying a new one overwrites the previous (exception: *Horned Crown* #57 skips cards with `BuffType > 0`).
+  - **Edition slot (`Edition`)**: Independent of Insignia; holds at most 1 card Edition (`Fear`, `Cunning`, or `Delight`). Applying a new Edition overwrites the previous Edition without removing `BuffType`.
+  - **Unmodified checks**: Note that *Heir Crown* (#72, `PlainCardsJoker`) checks **only** `BuffType` (`not card.BuffType or card.BuffType <= 0`), so a card with an Edition and no Insignia still counts for *Heir Crown*.
+- **Special card states**:
+  - **Morph** (`WildCard`, Insignia #3): Wild suit (`SuitDismissed() == true`) — matches every suit in `IsSameSuit` and suit-triggered Informants.
+  - **Chaos** (`StoneCard`, Insignia #8): `HandRecognizer` treats its rank as `-1` and `IsSameSuit` ignores it (no rank, no suit). Always added to `scoringCards` when played. Flat **`+50` Chips** (no rank Chips added). In `PerCard`, **skips all retriggers and skips all per-card Joker hooks**, while still triggering its own Card Edition (`Fear`/`Cunning`/`Delight`). Does **not** prevent *Ensemble* (#31) from flagging `IsCardConsideredFace` in non-`PerCard` checks (e.g., *Faceless* discard or *Spy* destruction).
+  - **Ensemble** (`Vision`, Informant #31): `HandRecognizer.IsCardConsideredFace(card, jokers)` returns `true` for every card when owned.
+
+## Poker Hands, Inclusion Rules & Lager Shandies
+
+`HandRecognizer.DetectPrimaryHand` checks the 9 active poker hands in strict descending priority order (first match wins). Extra filler cards played alongside a shorter core hand (up to 5 total cards) do **not** score unless **Radiatio** (`Splash`, #15) is owned or the filler card is **Chaos** (`StoneCard`, #8).
+
+| Priority | Hand Type ID | Poker Hand | Requirement (standard) | Matching Lager Shandy | Rarity | Lv.1 Chips | Lv.1 Integrity | Growth / Lv. (Chips / Integrity) | Lager Buy / Sell |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | 4 | **Straight Flush** | 5 cards of sequential rank and same suit | Ambrosia Lager | Supreme (Q4) | 100 | 10 | +40 / +5 | 3 / 1 |
+| 2 | 5 | **Four of a Kind** | 4 cards of the same rank (+ up to 1 filler) | Quadra Lager | Epic (Q3) | 80 | 8 | +40 / +4 | 3 / 1 |
+| 3 | 6 | **Full House** | 3 cards of one rank + 2 cards of another rank | Smokey Lager | Epic (Q3) | 60 | 6 | +25 / +3 | 3 / 1 |
+| 4 | 7 | **Flush** | 5 cards of the same suit | Unity Lager | Epic (Q3) | 50 | 6 | +15 / +3 | 3 / 1 |
+| 5 | 8 | **Straight** | 5 cards of sequential rank | Five Moons Lager | Epic (Q3) | 40 | 4 | +30 / +3 | 3 / 1 |
+| 6 | 9 | **Three of a Kind** | 3 cards of the same rank (+ up to 2 filler) | Triple Brew Lager | Epic (Q3) | 40 | 3 | +20 / +2 | 3 / 1 |
+| 7 | 10 | **Two Pair** | 2 pairs of different ranks (+ up to 1 filler) | Double Strength Lager | Epic (Q3) | 40 | 2 | +20 / +2 | 3 / 1 |
+| 8 | 11 | **One Pair** | 2 cards of the same rank (+ up to 3 filler) | Golden Lager | Epic (Q3) | 30 | 2 | +15 / +2 | 3 / 1 |
+| 9 | 12 | **High Card** | No matching hand (highest card scores; `A` beats `K`) | Solo Lager | Epic (Q3) | 10 | 1 | +10 / +2 | 3 / 1 |
+
+- **Unwired higher hands in Lua**: `lc_B_HandRecognizer.lua` contains helper functions `CheckFlushFive`, `CheckFlushHouse`, `CheckFiveOfAKind`, and `CheckRoyalFlush`, **none** of which are called by `DetectPrimaryHand` or `GetAllContainedHandTypes`. At runtime, Flush Five / Five of a Kind evaluate as **Four of a Kind**, Flush House as **Full House**, and Royal Flush as **Straight Flush**.
+- **Level scaling formula**: For hand level `L >= 1`, `Base Chips = Score + GrowthScore × (L - 1)` and `Base Integrity = Rate + GrowthRate × (L - 1)`. Using a **Lager Shandy** (`PlanetBase:Use`) calls `UpgradeHand` (+1 level permanently), increments `UsedPlanetTypes[PlanetType]` (tracked by *Professional Quaffer* #43), and triggers `OnPlanetUsed` on `Constellation` (if present).
+- **Straight & Flush modifier rules** (`lc_B_HandRecognizer.lua`):
+  - **Ace** works as low (`A-2-3-4-5`) or high (`10-J-Q-K-A`), never wrap-around.
+  - **Clemency** (`FourFinger`, #18): Reduces minimum card count for Straight, Flush, and Straight Flush to `4`. For Straight Flush, `IsSameSuit` must succeed **within the selected Straight cards**; duplicate ranks in the Straight are tie-broken by highest suit frequency (`Wild` = `∞`, `Stone/Chaos` = `-1`).
+  - **Leap of Faith** (`Shortcut`, #29): Raises greedy Straight `maxGap` from `1` to `2` (allows skipping 1 rank between consecutive cards).
+  - **High Card**: `A` (`1`) immediately wins; otherwise highest numeric rank (`2–13`) wins. Chaos cards return `-1`.
+- **Verified hand inclusion matrix** (`GetAllContainedHandTypes` runs **only on `primaryHandCards`**, never on unscored fillers):
+  - **Straight Flush** (4) contains: Straight Flush, Flush, Straight.
+  - **Four of a Kind** (5) contains: Four of a Kind, Three of a Kind, One Pair. (**Verified**: `CheckTwoPair` requires `>= 2` distinct ranks with `count >= 2`; Four of a Kind has only 1 rank, so it does **NOT** contain Two Pair despite an erroneous in-game tooltip.)
+  - **Full House** (6) contains: Full House, Three of a Kind, **Two Pair**, One Pair.
+  - **Flush** (7) contains: Flush.
+  - **Straight** (8) contains: Straight.
+  - **Three of a Kind** (9) contains: Three of a Kind, One Pair.
+  - **Two Pair** (10) contains: Two Pair, One Pair.
+  - **One Pair** (11) contains: One Pair.
+  - **High Card** (12) contains: High Card.
+
+## Scoring Formula & Exact 9-Phase Resolution Order
+
+Executed verbatim by `lc_B_ScoreCalculator:CalculateWithSteps` followed by `math.floor` in `GameManager:PlayCards`:
+
+1. **`Recognize`**: Call `HandRecognizer.RecognizeHand(config, cards, jokers)` to determine primary `handType`, `scoringCards`, `allHandTypes`, and original hand indices (`scoringCards` preserves the left-to-right order in which cards were played; `Radiatio` makes all played cards score; otherwise primary cards + all Chaos cards score).
+2. **`Setup`**: For each Informant **left → right**, invoke `OnSetup` (`EmitOnSetupSteps`). Runs **before `BaseScore`**:
+   - *Fortune Crown* (`SpaceJoker`, #41): 25% chance (`chance >= randomInt(10000)`) to upgrade `handType` immediately so this hand uses the new level.
+   - *Favoured Crown* (`HandLevelUp`, #52): Tracks primary `Two Pair` count; every 4th play upgrades `Two Pair` immediately.
+   - *Streak Crown* (`SameHand`, #53): If primary `handType` matches `LastHandType` within the same round, immediately grants Insider Info.
+3. **`BaseScore`**: Look up `handType` at its (possibly just-upgraded) `HandLevels[handType]` and initialize `totalChips = baseChips`, `totalMult = baseMult`.
+4. **`CardModify`**: For each Informant **left → right**, invoke `OnBeforeScore` (`EmitOnBeforeScoreSteps`) before any card scores:
+   - *Horned Crown* (`Magic`, #57): If primary hand is **High Card**, grants a random Insignia (`1–8`) to each scored card with no existing `BuffType` (does not overwrite). Newly granted Insignia **immediately apply in `PerCard`**.
+   - *Devouring Crown* (`Vampire`, #47): Loops over **ALL played `cards`** (including unscored fillers), strips `BuffType > 0`, and immediately updates `MultMultiplier`. If placed to the **right** of *Horned Crown*, it devours the Insignias *Horned Crown* just added; devoured cards lose their Insignia before `PerCard`.
+   - *Ouroboros Crown* (`Doctor1`, #50): Counts `BuffType > 0` across **ALL played `cards`** into `_pendingRecover` (actually added to `DiscardsRemaining` later during `PerJoker`).
+   - *Double Dealer* (`OneTurnKill`, #55): Increments `_handsPlayed`. *Photograph* (not in live 72), *SuitStraight* (#61), and *HandGrow* (#54) reset per-hand flags.
+5. **`PerCard`**: Iterate `scoringCards` **left → right**. Compute `totalTriggers = 1 + Σ GetCardRetriggerCount` (skipped if card is already `IsBroken` or is **Chaos**/`StoneCard`). For each trigger:
+   1. **Card Chips**: Rank Chips (`A=11`, `J/Q/K=10`, `2–10=value`), plus `+30` if `Seize` (`BonusCard`), OR flat `50` if `Chaos` (`StoneCard`).
+   2. **Card Insignia Mult/Money**: `Bellow` (`MultCard`) `+4` Integrity (table value; Lua fallback `5`); `Sacrifice` (`GlassCard`) `×2` Integrity and rolls `breakChance (25) >= randomInt(100)` → sets `card.IsBroken = true` (**finishes current trigger's Edition & Joker hooks, then skips all subsequent retriggers**); `Opportune Chance` (`LuckyCard`) independently rolls `2000 >= randomInt(10000)` (`+20` Integrity, `luckyTriggerCount += 1`) and `700 >= randomInt(10000)` (`+20` Insider Info added immediately via `SetCurrentMoney(bonus, "LuckyCard")`, `luckyTriggerCount += 1`). A single trigger hitting both procs counts as **2** Lucky triggers.
+   3. **Card Edition**: `Fear` (`Foil`) `+50` Chips, `Cunning` (`Holographic`) `+10` Integrity, `Delight` (`Polychrome`) `×1.5` Integrity. Emits shatter step if `card.IsBroken`.
+   4. **Per-card Informant hooks** (left → right; **completely skipped for `Chaos`/`StoneCard`!**): `OnCardChips` → `OnCardMult` → `OnCardMultMul` (suit crowns #1–#4, *Elite Privilege* #32, *Grand Debut* #33, *Coronation* #35, *Convergence Crown* #45, *Wonder Crown* #46).
+   5. Add trigger's `cardChips` into `totalCardChips`, then add `totalCardChips` to `totalChips` after the loop.
+6. **`PerHeld`**: First loop unplayed `heldCards` and apply `Lurk` (`SteelCard`, `×1.5` Integrity per held card). Then loop Informants left → right for `OnHeldCardEffect`. (Note: Lua passes list index `ci` rather than original hand index to animation steps, which does not affect math.)
+7. **`PerJoker`**: For each Informant **left → right**, sequentially execute:
+   1. `OnJokerChips` (`totalChips += bonus`)
+   2. `OnJokerMult` (`totalMult += multBonus`)
+   3. `OnJokerMultMul` (`totalMult *= mulFactor`)
+   4. `EmitEditionSteps` (that Informant's own `Fear` `+50` Chips / `Cunning` `+10` Integrity / `Delight` `×1.5` Integrity).
+   - **Ordering rule**: Place `+Integrity` Informants on the left and `×Integrity` Informants on the right. Also place *Ouroboros Crown* (#50) to the **left** of *Frugality* (#24) and *Cornered Crown* (#36) so its recovered discards count immediately on the same hand.
+8. **`AfterScore`**: Each Informant may invoke `OnAfterScore` to modify `totalChips` / `scoreDetails`. Compute `finalScore = totalChips × totalMult`.
+9. **`FinalScore`**: Returns steps and `finalScore`; `GameManager:PlayCards` applies **`score = math.floor(score)`**.
+
+## Economy, Round Rewards & Table Service
+
+- **Currency**: **Insider Info** (`CurrentMoney` / 秘密线索). Spent at **Table Service** (`Shop`).
+- **End-of-round settlement order** (`GameManager:EndRound` → `CalcBlindReward`):
+  1. **`_SettleHandCardBuffs`**: Each **Bind** (`GoldCard`, #6) remaining in `HandCards` adds `+3` Insider Info (from live table; Lua fallback constant `10`) to `_pendingGoldCardReward` (not added to `CurrentMoney` yet).
+  2. **`ReturnCards`**: Moves all cards in `HandCards`, `PlayedCards`, and `DiscardPile` back into `DeckCards`, except cards with `IsBroken == true` which move permanently into `DestructCards`.
+  3. **`OnRoundEnd`**: Fires `PlayerEffect:OnRoundEnd`, then each Informant's `OnRoundEnd` (e.g., *Austerity* #23, *Double Dealer* #55, *Streak Crown* #53 reset, *Ouroboros Crown* #50 reset, *Refreshing Approach* #58 commits `ShopRefreshCount`).
+  4. **`FreezeBlindRewardContext`**: Freezes `CurrentMoney`, `MoneyAtBlindStart`, `HandsRemaining`, `RoundBounus`, `goldCardReward`, `playerEffectBonus`, `jokerRewards` (`OnBlindSettle`), and `IgnoreMoney` (`CalcBlindIgnoreMoney`).
+- **Round-end reward formula** (`CalcBlindReward`):
+  - **Win reward (`roundBonus`)**: From `P_BalatroPVEFieldTable.RewardID` (`4` on Tiers I–III, `3` on Tiers IV–VIII where the tier modifier text states *"-1"*; wiki Rules overview summarizes base reward as `3` — see *Verified Edge Rules & Known Lua Quirks*).
+  - **Remaining Plays bonus**: `+1` Insider Info per remaining Play (`LeftHandsReward × HandsRemaining`).
+  - **Interest (`moneyProfit`)**: `min(floor((currentMoney + goldCardReward) / 5), 5)`. Note: **`Bind` (`GoldCard`) round-end reward IS counted toward Interest**; disabled completely on Bentham's *Flowing Source* deck (`OnBlindAwardCalcMoneyProfit() == false`). `LuckyCard` mid-round payouts are already inside `CurrentMoney` (tracked in `CalcBlindIgnoreMoney` to avoid double-counting in the reward delta display).
+  - **PlayerEffect bonus**: Bentham's *Flowing Source* deck (Dungeon 4) grants `HandsRemaining × P1 + DiscardsRemaining × P2` (`+1` per remaining Play and Discard) in place of Interest.
+  - **Informant `OnBlindSettle` bonuses**: *Silverium Insight* (#17) `+4`; *Professional Quaffer* (#43) `+1` per Lager Shandy drunk (`UsedPlanetTypes` sum); *Double Dealer* (#55) `+3` if `AddMoney` flag is true (see quirk note).
+- **Table Service (`ShopManager`, `P_BalatroShopTable`, `P_BalatroShopDropTable`)**:
+  - Generates **4 slots** (`Slot1DropId`–`Slot4DropId`) from weighted drop groups. Owned Informant types and types already rolled in an earlier slot of the same shop are excluded; if all Informants in a drop group are excluded, fallback draws from Drop Group `2` (Planet/Tarot only).
+  - **4-slot drop pool mapping**:
+    - Shop `100` (Tiers I–V): `Slot1=10001`, `Slot2=10001`, `Slot3=102`, `Slot4=103`.
+    - Shop `106` (Tier VI *Velvet Chamber*): `Slot1=10601`, `Slot2=10601`, `Slot3=102`, `Slot4=103`.
+    - Shop `107` (Tier VII *Candlelit Dais*): `Slot1=10701`, `Slot2=10701`, `Slot3=102`, `Slot4=103`.
+    - Shop `108` (Tier VIII *Scarlet Depths*): `Slot1=10801`, `Slot2=10801`, `Slot3=102`, `Slot4=103`.
+    - First-clear tutorial shops (`300` / `400` / `500`, Rounds 1–3): Shop `300` (`301` = Wax Seal #8 *Moonlight Fervour*, `10001`, `102`, `103`); Shop `400` (`10001`, `10001`, `402` = Lager #7 *Double Strength Lager*, `103`); Shop `500` (`501` = Informant #12 *Synergy Crown* w/ `Delight`, `502` = Informant #3 *Crescent Crown* w/ `Cunning`, `102`, `103`).
+  - **Mixed pools (`10001` / `10601` / `10701` / `10801`) — identical total weight `9,748`**:
+    - **Informants (72 cards)**: Total `6,886` (`70.640%` of mixed pool). **Non-monotonic per-card weights** (`Q1 > Q4 > Q3 > Q2`):
+      - `Q1` (36 cards): `128` each → `4,608` (`66.918%` of Informants, `47.271%` of pool; `~1.313%` per card).
+      - `Q2` (25 cards): `57` each → `1,425` (`20.694%` of Informants, `14.618%` of pool; `~0.585%` per card).
+      - `Q3` (7 cards): `71` each → `497` (`7.218%` of Informants, `5.098%` of pool; `~0.728%` per card).
+      - `Q4` (4 cards): `89` each → `356` (`5.170%` of Informants, `3.652%` of pool; `~0.913%` per card — each Q4 is more common than an individual Q2 or Q3).
+    - **Lager Shandies (9 cards)**: `159` each → `1,431` (`14.680%` of mixed pool; Q3 ×8 = `1,272`, Q4 *Ambrosia Lager* ×1 = `159`).
+    - **Wax Seals (17 cards; excludes #16 *Fission*)**: Total `1,431` (`14.680%` of mixed pool) — #18 *Decay* = `114` (`1.169%`), #4 *Data Leak* = `72` (`0.739%`), other 15 cards = `83` each (`0.851%`).
+  - **Dedicated Slot 3 — Lager pool `102`** (total weight **`900`**): All 9 Lager Shandies have weight `100` (`11.111%` each).
+  - **Dedicated Slot 4 — Wax Seal pool `103`** (total weight **`10,000`**, 17 cards; **excludes #16 *Fission***): #18 *Decay* = `800` (`8.0%`), #4 *Data Leak* = `500` (`5.0%`), other 15 Wax Seals = `580` each (`5.8%`).
+  - **Refresh (reroll) cost**: Live config starts at `4` Insider Info, increases by `+1` per refresh in the same visit, and resets to `4` next round (Lua fallback `ShopRefreshCost = 2`).
+  - **Sell value rule**: `floor(Buy Price / 2)` for every Informant (across all 5 editions), every Lager Shandy, and 17 of 18 Wax Seals. Sole exception: **Data Leak** (Wax Seal #4) buys for `4` and sells for `3`.
+
+## Editions & Fate Tag
+
+Editions apply to **Informants** in Table Service (identical `EditionValue` weight array `[8130, 800, 560, 300, 210]`, sum = **`10,000`**, across all 4 normal difficulty shop pools `10001`/`10601`/`10701`/`10801`) and to **playing cards** via Wax Seals (`Fear`, `Cunning`, `Delight` only). `Fervour` applies to Informants only.
+
+| Edition Key | Official Name | Lua Enum | Effect | Shop Weight / Chance | Informant Buy Price Delta | Card Source Wax Seal |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `none` | **Base** | Default | No edition modifier | `8130` (`81.3%`) | `+0` | — |
+| `fear_foil` | **Fear** | `Foil` | `+50` Chips | `800` (`8.0%`) | `+2` | Deterrence (#13) |
+| `cunning_holographic` | **Cunning** | `Holographic` | `+10` Integrity | `560` (`5.6%`) | `+3` | Affectation (#14) |
+| `joy_polychrome` | **Delight** | `Polychrome` | `1.5×` Integrity | `300` (`3.0%`) | `+5` | Ingratiation (#15) |
+| `fanatic_negative` | **Fervour** | `Negative` | `+1` Informant slot limit (`MaxJokerSlots`) | `210` (`2.1%`) | `+5` | — |
+
+- **Fate tag** (`IsEternal` / `Fate`): Extra tag on Informants in Table Service governed by `TagValue`. Cannot be sold (`GameManager:SellJoker` returns `false`) or destroyed. No price delta. Exact probabilities by drop pool:
+  - Normal (`10001`, Tiers I–V): `[0]` → **`0%`**.
+  - Tier VI *Velvet Chamber* (`10601`): `[9000, 1000]` → **`10%`**.
+  - Tier VII *Candlelit Dais* (`10701`): `[8000, 2000]` → **`20%`**.
+  - Tier VIII *Scarlet Depths* (`10801`): `[7000, 3000]` → **`30%`**.
+
+## Card Insignia (8 Total)
+
+A playing card holds at most 1 Insignia (`BuffType`). Applying another Insignia overwrites the previous one (except *Horned Crown* #57).
+
+| ID | Name | Lua Buff Enum | Slug | Effect | Key Param | Source Wax Seal |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | **Seize** | `BonusCard` | `seize` | Rank Chips `+ 30` when scored | `30` | Ascension (#2) |
+| 2 | **Bellow** | `MultCard` | `bellow` | `+4` Integrity when scored (Lua fallback `5`, table `4`) | `4` | Empowerment (#1) |
+| 3 | **Morph** | `WildCard` | `morph` | Wild suit — counts as any suit | — | Alchemy (#3) |
+| 4 | **Sacrifice** | `GlassCard` | `sacrifice` | `2×` Integrity when scored; `25%` chance to shatter (`IsBroken`) | `2`, `25%` | Offering (#11) |
+| 5 | **Lurk** | `SteelCard` | `lurk` | `1.5×` Integrity in `PerHeld` while remaining in hand | `1.5` | Disappearance (#10) |
+| 6 | **Bind** | `GoldCard` | `bind` | `+3` Insider Info at round end while in hand (counts toward Interest) | `3` | Chains (#12) |
+| 7 | **Opportune Chance** | `LuckyCard` | `opportune-chance` | Independent `20%` (`+20` Integrity) & `7%` (`+20` Info, immediate) | `2000=20`, `700=20` | Opportunity (#17) |
+| 8 | **Chaos** | `StoneCard` | `chaos` | No rank/suit; always scores flat `+50` Chips; skips retriggers & per-card Joker hooks | `50` | Transformation (#9) |
+
+## Wax Seals (18 Total)
+
+All 18 Wax Seals are Epic (`Q3`) single-use consumables (Lua `Tarot` type) held in the 2 `ConsumableSlots`.
+
+| ID | Name | Category | Lua Class / Type | Target | Effect | Buy / Sell | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | **Empowerment** | Insignia | `TheEmpress` | 2 cards | Apply **Bellow** (`+4` Integrity) | 3 / 1 | Sets `BuffValue=4`; runtime reads table param `4` |
+| 2 | **Ascension** | Insignia | `TheHierophant` | 2 cards | Apply **Seize** (`+30` Chips) | 3 / 1 | Overwrites existing Insignia |
+| 3 | **Alchemy** | Insignia | `TheLovers` | 1 card | Apply **Morph** (wild suit) | 3 / 1 | Lua only reads `selectedCards[1]` |
+| 4 | **Data Leak** | Utility | `TheHermit` | Instant (0) | `CurrentMoney += min(CurrentMoney, 20)` | 4 / 3 | Sell exception (`3` not `2`); cap `HermitMoneyBonusLimit = 20` |
+| 5 | **Frost Over** | Suit Convert | `TheStar` | Up to 3 | Convert suit to **Snowflake** (`Diamonds`) | 2 / 1 | Calls `SortHandCards()`; keeps rank/Buff/Edition |
+| 6 | **Spout Wings** | Suit Convert | `TheMoon` | Up to 3 | Convert suit to **Feather** (`Clubs`) | 2 / 1 | Calls `SortHandCards()`; keeps rank/Buff/Edition |
+| 7 | **Verdant Growth** | Suit Convert | `TheSun` | Up to 3 | Convert suit to **Rose** (`Hearts`) | 2 / 1 | Calls `SortHandCards()`; keeps rank/Buff/Edition |
+| 8 | **Moonlight Fervour** | Suit Convert | `TheWorld` | Up to 3 | Convert suit to **Moon** (`Spades`) | 2 / 1 | Calls `SortHandCards()`; keeps rank/Buff/Edition |
+| 9 | **Transformation** | Insignia | `TheTower` | 1 card | Apply **Chaos** (no rank/suit, `+50` Chips) | 3 / 1 | Overwrites existing Insignia |
+| 10 | **Disappearance** | Insignia | `TheChariot` | 1 card | Apply **Lurk** (`1.5×` Integrity in hand) | 3 / 1 | Overwrites existing Insignia |
+| 11 | **Offering** | Insignia | `TheJustice` | 1 card | Apply **Sacrifice** (`2×` Integrity, 25% break) | 3 / 1 | Overwrites existing Insignia |
+| 12 | **Chains** | Insignia | `Devil` | 1 card | Apply **Bind** (`+3` Info at round end in hand) | 3 / 1 | Overwrites existing Insignia |
+| 13 | **Deterrence** | Edition | `TheFoil` | 1 card | Apply **Fear** (`+50` Chips) edition | 5 / 2 | Overwrites card Edition only |
+| 14 | **Affectation** | Edition | `TheHolographic` | 1 card | Apply **Cunning** (`+10` Integrity) edition | 6 / 3 | Overwrites card Edition only |
+| 15 | **Ingratiation** | Edition | `ThePolychrome` | 1 card | Apply **Delight** (`1.5×` Integrity) edition | 7 / 3 | Overwrites card Edition only |
+| 16 | **Fission** | Utility | `TheCopy` | 1 card | Duplicate card into `DeckCards` (copies Buff/Edition/Seal) | 5 / 2 | **Excluded from shop pools** (`10001`/`10601`/`10701`/`10801`/`103`); notifies `Hologram` (#38) |
+| 17 | **Opportunity** | Insignia | `TheMagic` | 1 card | Apply **Opportune Chance** (`20%` +20 Int, `7%` +20 Info) | 3 / 1 | Overwrites existing Insignia |
+| 18 | **Decay** | Utility | `TheDestruct` | Up to 2 | Move selected hand card(s) to `DestructCards` | 3 / 1 | **Does NOT auto-redraw**; notifies #65/#66 |
+
+- **Additional Lua-defined Spectral Cards** (`SMC_Common_Balatro.SpectralsTable` — implemented in `lua/logic/lc_B_S_*.lua`, **not** present in `src/data/waxSeals.json`, `P_BalatroShopDropTable`, `P_BalatroShopTable`, or `P_BalatroConst`; `cs_balatro.proto` defines `item_type` only as `1=Joker, 2=Planet, 3=Tarot, 4=Package` with no client-visible event toggle):
+  - **Familiar** (Q3, buy 4 / sell 2): Destroy `1` random hand card, add `3` (`FamiliarAddCount`) random enhanced face cards (`J/Q/K`, random Buff from Seize/Bellow/Sacrifice/Lurk).
+  - **Grim** (Q3, buy 4 / sell 2): Destroy `1` random hand card, add `2` (`GrimAddCount`) random enhanced Aces.
+  - **Incantation** (Q3, buy 4 / sell 2): Destroy `1` random hand card, add `4` (`IncantationAddCount`) random enhanced number cards (`2–10`).
+  - **Immolate** (Q3, buy 4 / sell 2): Requires `>= 5` hand cards; destroys `5` (`ImmolateDestroyCount`) random hand cards and adds `+20` (`ImmolateMoney`) Insider Info.
+  - **Wraith** (Q4, buy 4 / sell 2): Requires an open Informant slot; sets `CurrentMoney = 0`, adds 1 random Informant with `Quality >= 2`. *(Lua bug: clears money before checking if candidate table exists, and passes `Type` instead of `ID` to `AddJoker`.)*
+  - **BlackHole** (Q4, buy 6 / sell 3): Adds `+1` to every `HandLevels[i]` directly, bypassing `UpgradeHand` and `UsedPlanetTypes`.
+
+## Informants (72 Total)
+
+Rarities: `Q1` Common, `Q2` Rare, `Q3` Epic, `Q4` Supreme. Base prices are for `Base` edition (`+2/+3/+5/+5` buy for Fear/Cunning/Delight/Fervour; sell is `floor(buy/2)`). Five shell Informants (**#15 Radiatio**, **#18 Clemency**, **#20 Alliance**, **#29 Leap of Faith**, **#31 Ensemble**) have no hooks of their own and take effect via external checks in `HandRecognizer` / `SuitJoker`.
+
+| ID | Name | Lua Key | Rarity | Buy / Sell | Phase / Hook | Effect |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | **Frost Crown** | `GreedJoker` | Q1 | 5 / 2 | PerCard | Scored **Snowflake** (`Diamonds`) cards grant `+3` Integrity (respects Morph & Alliance). |
+| 2 | **Bloodrose Crown** | `LustJoker` | Q1 | 5 / 2 | PerCard | Scored **Rose** (`Hearts`) cards grant `+3` Integrity (respects Morph & Alliance). |
+| 3 | **Crescent Crown** | `WrathJoker` | Q1 | 5 / 2 | PerCard | Scored **Moon** (`Spades`) cards grant `+3` Integrity (respects Morph & Alliance). |
+| 4 | **Windswept Crown** | `GluttonyJoker` | Q1 | 5 / 2 | PerCard | Scored **Feather** (`Clubs`) cards grant `+3` Integrity (respects Morph & Alliance). |
+| 5 | **Pair Crown** | `JoyousJoker` | Q1 | 3 / 1 | PerJoker | `+8` Integrity if `allHandTypes` contains **One Pair**. |
+| 6 | **Trio Crown** | `EccentricJoker` | Q1 | 4 / 2 | PerJoker | `+12` Integrity if `allHandTypes` contains **Three of a Kind**. |
+| 7 | **Mirror Crown** | `LunaticJoker` | Q1 | 5 / 2 | PerJoker | `+10` Integrity if `allHandTypes` contains **Two Pair** (includes Full House; **not** Four of a Kind). |
+| 8 | **Flow Crown** | `WildJoker` | Q1 | 4 / 2 | PerJoker | `+12` Integrity if `allHandTypes` contains **Straight**. |
+| 9 | **Family Crown** | `ZanyJoker` | Q1 | 4 / 2 | PerJoker | `+10` Integrity if `allHandTypes` contains **Flush**. |
+| 10 | **Gemini Crown** | `TreacherousJoker` | Q1 | 3 / 1 | PerJoker | `+50` Chips if `allHandTypes` contains **One Pair**. |
+| 11 | **Triple Crown** | `CunningJoker` | Q1 | 4 / 2 | PerJoker | `+80` Chips if `allHandTypes` contains **Three of a Kind**. |
+| 12 | **Synergy Crown** | `CleverJoker` | Q1 | 4 / 2 | PerJoker | `+60` Chips if `allHandTypes` contains **Two Pair** (includes Full House; **not** Four of a Kind). |
+| 13 | **Consecutive Crown** | `InsidiousJoker` | Q1 | 4 / 2 | PerJoker | `+60` Chips if `allHandTypes` contains **Straight**. |
+| 14 | **Lineage Crown** | `ShrewdJoker` | Q1 | 4 / 2 | PerJoker | `+60` Chips if `allHandTypes` contains **Flush**. |
+| 15 | **Radiatio** | `Splash` | Q1 | 3 / 1 | External | Every played card is included in `scoringCards`. |
+| 16 | **Wax Collector** | `UseItem` | Q2 | 6 / 3 | OnItemUsed / PerJoker | Gains `+0.1×` Integrity per `3` Wax Seals used (`1 + floor(count/3) × 0.1`). |
+| 17 | **Silverium Insight** | `GoldenJoker` | Q1 | 6 / 3 | OnBlindSettle | Gain `4` Insider Info at end of each round. |
+| 18 | **Clemency** | `FourFinger` | Q2 | 7 / 3 | External | Flushes, Straights, and Straight Flushes require only `4` cards (tie-breaks Straight duplicates by suit frequency). |
+| 19 | **Family Ties** | `Tribe` | Q3 | 8 / 4 | PerJoker | `2×` Integrity if `allHandTypes` contains **Flush**. |
+| 20 | **Alliance** | `BlurredJoker` | Q2 | 7 / 3 | External | Pairs **Rose + Moon** (`Hearts + Spades`) and **Snowflake + Feather** (`Diamonds + Clubs`). |
+| 21 | **The Deal** | `HappyAndy` | Q2 | 7 / 3 | Modifier | `HandLimit -1`; `DiscardsPerRound +3`. On sell/remove, restores limit, reduces discards, refills hand. |
+| 22 | **Betrayal** | `King` | Q2 | 6 / 3 | OnDiscard / PerJoker | Permanently gains `+5` Chips per face card discarded (uses `IsCardConsideredFace`). |
+| 23 | **Austerity** | `DiscordGrow` | Q4 | 8 / 4 | OnRoundEnd / PerJoker | Permanently gains `+0.3×` Integrity if `DiscardsRemaining >= 3` at round end. |
+| 24 | **Frugality** | `TheBanner` | Q1 | 5 / 2 | PerJoker | `+25` Chips per remaining discard (place right of #50 to include recovered discards). |
+| 25 | **Commoner's Chronicle** | `DiscordMoney` | Q1 | 5 / 2 | OnDiscard | `+5` Insider Info once per discard if `>= 2` Insignia cards (`BuffType > 0`) are discarded together. |
+| 26 | **Odd Supremacy** | `FailedStandUp` | Q2 | 8 / 4 | Retrigger | Odd-ranked cards (`A, 3, 5, 7, 9`) retrigger `1` extra time in `PerCard` (skipped on Chaos). |
+| 27 | **Even Supremacy** | `FailedStandUp1` | Q2 | 6 / 3 | Retrigger | Even-ranked cards (`2, 4, 6, 8, 10`) retrigger `1` extra time in `PerCard` (skipped on Chaos). |
+| 28 | **Rhythm Crown** | `TheRunner` | Q1 | 5 / 2 | PerJoker | Permanently gains `+15` Chips whenever `allHandTypes` contains **Straight**. |
+| 29 | **Leap of Faith** | `Shortcut` | Q2 | 7 / 3 | External | Straight `maxGap = 2` (allows skipping 1 rank between cards). |
+| 30 | **Straight and Narrow** | `Order` | Q3 | 8 / 4 | PerJoker | `3×` Integrity if `allHandTypes` contains **Straight**. |
+| 31 | **Ensemble** | `Vision` | Q3 | 5 / 2 | External | `IsCardConsideredFace` returns `true` for all cards. |
+| 32 | **Elite Privilege** | `HorrorFace` | Q1 | 4 / 2 | PerCard | Scored face cards grant `+30` Chips (skipped on Chaos). |
+| 33 | **Grand Debut** | `JQKMult` | Q1 | 5 / 2 | PerCard | Scored face cards grant `+6` Integrity (skipped on Chaos). |
+| 34 | **Encore** | `ComedyAndTragedy` | Q3 | 6 / 3 | Retrigger | Scored face cards retrigger `1` extra time (respects Ensemble; skipped on Chaos). |
+| 35 | **Coronation** | `Triboulet` | Q4 | 8 / 4 | PerCard | Scored `K` (`13`) and `Q` (`12`) grant `2×` Integrity (skipped on Chaos). |
+| 36 | **Cornered Crown** | `DiscordMult` | Q1 | 5 / 2 | PerJoker | `+15` Integrity while `DiscardsRemaining >= 2` (place right of #50 to include recovered discards). |
+| 37 | **Chaos Crown** | `StoneJoker` | Q2 | 6 / 3 | PerJoker | `+25` Chips per **Chaos** card across all 4 active zones (`Deck/Hand/Played/Discard`). |
+| 38 | **The Benevolent** | `Hologram` | Q2 | 7 / 3 | DeckAdd / PerJoker | Gains `+0.2×` Integrity per card added to deck (`AddPokerToDeck`/`CopyPokerToDeck`). *Lua bug: `CardsAdded` not persisted on reload.* |
+| 39 | **Chaos Summoner** | `MarbleJoker` | Q2 | 6 / 3 | OnRoundStart | Adds `1` random **Chaos** card to `DeckCards` at round start (triggers #38). |
+| 40 | **Acquaintances** | `AbstractJoker` | Q1 | 4 / 2 | PerJoker | `+3` Integrity per Informant currently owned (including itself). |
+| 41 | **Fortune Crown** | `SpaceJoker` | Q2 | 5 / 2 | **Setup** | `25%` (`2500/10000`) chance to level up played `handType` by `+1` **before `BaseScore`**. |
+| 42 | **Final Throes** | `Acrobat` | Q2 | 6 / 3 | PerJoker | `3×` Integrity on final Play of round (`HandsRemaining == 1`). |
+| 43 | **Professional Quaffer** | `Satellite` | Q2 | 6 / 3 | OnBlindSettle | `+1` Insider Info at round end per Lager Shandy drunk (`Σ UsedPlanetTypes`). |
+| 44 | **The Lurker** | `SteelJoker` | Q2 | 7 / 3 | PerJoker | `1 + floor(count / 2) × 0.15`× Integrity for Insignia cards across all 4 active zones. |
+| 45 | **Convergence Crown** | `EvenSteven` | Q1 | 4 / 2 | PerCard | Scored even-ranked cards (`2, 4, 6, 8, 10`) grant `+4` Integrity (skipped on Chaos). |
+| 46 | **Wonder Crown** | `OddTodd` | Q1 | 4 / 2 | PerCard | Scored odd-ranked cards (`A, 3, 5, 7, 9`) grant `+31` Chips (skipped on Chaos). |
+| 47 | **Devouring Crown** | `Vampire` | Q2 | 7 / 3 | **CardModify** / PerJoker | Strips `BuffType > 0` from **all played cards** before `PerCard`; permanently gains `+0.1×` Integrity per Insignia devoured. |
+| 48 | **The Privileged** | `Juggler` | Q1 | 4 / 2 | Modifier | `HandLimit +1`. Subtracted on sell/remove. |
+| 49 | **The Fastidious** | `Drunkard` | Q1 | 4 / 2 | Modifier | `DiscardsPerRound +1`. Subtracted on sell/remove. |
+| 50 | **Ouroboros Crown** | `Doctor1` | Q1 | 4 / 2 | CardModify / PerJoker | Counts `BuffType > 0` across **all played cards**; per `2` cards, grants `+1` discard during `OnJokerChips` (resets at round end). |
+| 51 | **Goodwill Crown** | `HandAllLevelMult` | Q2 | 6 / 3 | PerJoker | Adds `(sum of all 9 hand levels) × 2` to Integrity. |
+| 52 | **Favoured Crown** | `HandLevelUp` | Q2 | 7 / 3 | **Setup** | Tracks primary **Two Pair** (`allHandTypes[1]`); every `4`th play levels up Two Pair by `+1` **before `BaseScore`**. |
+| 53 | **Streak Crown** | `SameHand` | Q2 | 4 / 2 | **Setup** | `+7` Insider Info for consecutive primary **High Card** plays **within the same round** (`LastHandType` resets at round end). |
+| 54 | **Twin Crown** | `HandGrow` | Q1 | 5 / 2 | PerJoker | Permanently gains `+8` Integrity once per hand if `allHandTypes` contains **One Pair**. |
+| 55 | **Double Dealer** | `OneTurnKill` | Q1 | 5 / 2 | CardModify / RoundEnd | Round win in `<= 1` Play: `+0.1×` Integrity. Else sets `AddMoney = true` (`+3` Info on settle). *Lua bug: resets `bAddMoney` not `AddMoney`, staying permanently on after first non-OTK.* |
+| 56 | **Solitary Crown** | `Poor1` | Q3 | 8 / 4 | PerJoker | Intended: `+4` Integrity per unscored played card. *Lua quirk: `Poor1Joker.lua` reads `#gm.PlayedCards` (cumulative prior round cards) instead of `#ctx.playCards`.* |
+| 57 | **Horned Crown** | `Magic` | Q3 | 8 / 4 | **CardModify** | When primary hand is **High Card**, grants a random Insignia (`1–8`) to scored cards with no `BuffType` (does not overwrite; applies immediately in `PerCard`). |
+| 58 | **Refreshing Approach** | `RefreshStronger2` | Q4 | 8 / 4 | PerJoker | `+20` Chips and `+0.1×` Integrity per Table Service refresh **after purchase** (`SavedRefreshCount + ShopRefreshCount - RefreshCountAfterBuy`). |
+| 59 | **Higher Education** | `HandLevelChips` | Q2 | 5 / 2 | PerJoker | `+15` Chips per level of the primary played hand (`allHandTypes[1]`). |
+| 60 | **Diversity Set** | `UniqueRanks` | Q1 | 3 / 1 | PerJoker | `+60` Chips if `>= 2` scored cards (`ctx.cards`) have all distinct raw `Number` values (does **not** filter Chaos). |
+| 61 | **Cajoling** | `SuitStraight` | Q1 | 5 / 2 | PerJoker | **Permanently gains `+50` Chips** once per hand if `allHandTypes` has **Straight** AND `IsSameSuit(ctx.playCards, rules, 3)` is true (checks all played cards). |
+| 62 | **Complete Set** | `FullHand` | Q1 | 5 / 2 | PerJoker | **Permanently gains `+4` Integrity** each hand with exactly `5` scored cards (`#ctx.cards == 5`). |
+| 63 | **Duality Crown** | `TwoCrads` | Q1 | 4 / 2 | PerJoker | `+15` Integrity if exactly `2` cards are scored (`#ctx.cards == 2`). |
+| 64 | **Sacrificial Crown** | `SpareCards` | Q1 | 3 / 1 | PerJoker | `+20` Chips per non-scoring played card (`#ctx.playCards - #ctx.cards`). |
+| 65 | **Thief** | `CardDestruction` | Q2 | 6 / 3 | OnItemUsed / PerJoker | Permanently gains `+20` Chips per card destroyed via **Decay** (`TheDestruct`) or **Sacrifice** (`IsBroken`). *Lua typo: assigns `self.Chip` instead of `self.Chips`.* |
+| 66 | **Spy** | `FaceDestruction` | Q4 | 8 / 4 | OnItemUsed / PerJoker | Permanently gains `+0.3×` Integrity per **face** card destroyed via **Decay** — *Lua quirk: for `IsBroken` (`Sacrifice`) cards, counts ANY broken card without checking face.* |
+| 67 | **Assassin** | `ThinDeck` | Q2 | 6 / 3 | OnItemUsed / PerJoker | `+10` Integrity per card `GetAllDeckCardsCount()` is below **`52`** (`4 × 13`). **Lorin's 40-card deck starts at `+120` Integrity.** |
+| 68 | **Speculator** | `LuckyTrigger` | Q2 | 6 / 3 | PerJoker | Permanently gains `+0.2×` Integrity per **Opportune Chance** proc (Mult proc and Money proc each count `+1` separately). |
+| 69 | **Collector** | `MarkVariety` | Q3 | 8 / 4 | PerJoker | `1 + distinctBuffTypes × 0.3`× Integrity scanning **all 4 active zones** (`Deck/Hand/Discard/Played`), not only the starting deck. |
+| 70 | **Miser** | `LagreHand` | Q2 | 6 / 3 | Modifier | `HandLimit +2`; `HandsPerRound -1`. Restored on sell/remove. |
+| 71 | **High Stability** | `SparePair` | Q2 | 6 / 3 | PerJoker | **Permanently gains `+10` Integrity** each hand with exactly `2` non-scoring played cards (`#ctx.playCards - #ctx.cards == 2`). |
+| 72 | **Heir Crown** | `PlainCards` | Q1 | 5 / 2 | PerJoker | `+3` Chips and `+2` Integrity per scored card with **no Insignia (`BuffType`)** (Edition-only cards still count). |
+
+## Dungeons, Character Decks & Difficulty Tiers
+
+There are **6 Dungeons** (`PlayerEffect`) and **8 canonical Difficulty Tiers** (`I`–`VIII`). Red Rose has all 8 tiers (`101`–`108`); Dungeons 2–6 each have 3 tiers corresponding to Tiers VI–VIII (`201`–`203`, `301`–`303`, `401`–`403`, `501`–`503`, `601`–`603`) with **identical** `GoalPoint`, `round_count`, `hell_start_round`, `reward_id`, and `shop_id` values.
+
+| ID | Character | Deck Name | Lua PlayerEffect | Deck Rule & Runtime Details | Unlock Requirement | Popularity Lv. |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | **Red Rose** | Lone Thorn | `Rosy` | `+10` starting Insider Info (`14` total; handled outside empty `RosyPlayerEffect:OnRoundStart`) | Unlocked by default | 0 |
+| 2 | **Alf** | Unsated Curiosity | `Alf` | `MaxJokerSlots +1` (`6`); `HandsPerRound -1` (`3`) | Clear Red Rose Tier V (`105`) | 0 |
+| 3 | **Lorin** | The Crownless | `Lorin` | Removes `J, Q, K` (`1..10` per suit = `40` cards; triggers *Assassin* #67 for `+120` immediately) | Popularity Lv. 4 + Clear Red Rose Tier V | 4 |
+| 4 | **Bentham** | Flowing Source | `Bentham` | Remaining Plays **and** Discards each grant `+1` Info at round end; **Interest disabled** (`OnBlindAwardCalcMoneyProfit() == false`) | Popularity Lv. 5 + Clear Red Rose Tier V | 5 |
+| 5 | **Argos** | Hearty Banquet | `Argos` | `HandLimit +2` (`10`); `MaxJokerSlots -1` (`4`) | Popularity Lv. 6 + Clear Red Rose Tier V | 6 |
+| 6 | **Gratia** | Pure of Heart | `Gratia` | Starts with `{Spades, Spades, Clubs, Clubs}` = `26` **Moon** + `26` **Feather** (no Rose/Snowflake) | Popularity Lv. 8 + Clear Red Rose Tier V | 8 |
+
+Canonical Difficulty Tiers (Red Rose `101`–`108`; shared Tiers VI–VIII across Dungeons 2–6):
+
+| Tier | Name (ID) | Total Rounds | Regular Clear | Scarlet Finale Start | Best Point | `reward_id` / `shop_id` | Modifiers |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| I | Outsiders' Hall (`101`) | 6 | R6 | None | 100 | `4` / `100` | Base rules |
+| II | Public Parlour (`102`) | 8 | R8 | None | 100 | `4` / `100` | Base rules |
+| III | Silent Corridor (`103`) | 10 | R10 | None | 100 | `4` / `100` | Base rules |
+| IV | Contender Lounge (`104`) | 20 | R12 | R13 | 160 | `3` / `100` | Clear Insider Info `-1` |
+| V | Round Table Hall (`105`) | 20 | R12 | R13 | 160 | `3` / `100` | Higher GoalPoints; Clear Insider Info `-1` |
+| VI | Velvet Chamber (`106` / `x01`) | 22 | R12 | R13 | 170 | `3` / `106` | `Fate` Informants (`10%`); higher GoalPoints; Clear Info `-1` |
+| VII | Candlelit Dais (`107` / `x02`) | 24 | R14 | R15 | 190 | `3` / `107` | `BlueNotes` (`Discards -1`); `Fate` (`20%`); higher GoalPoints; Clear Info `-1` |
+| VIII | Scarlet Depths (`108` / `x03`) | 24 | R14 | R15 | 190 | `3` / `108` | Further increased GoalPoints; `BlueNotes` (`Discards -1`); `Fate` (`30%`); Clear Info `-1` |
+
+Complete Round-by-Round `GoalPoint` Arrays (R1 through final round; Scarlet Finale rounds marked with `|`):
+
+- **Tier I (`101`, R1–R6)**: `120, 225, 300, 1000, 1500, 2000`
+- **Tier II (`102`, R1–R8)**: `150, 225, 300, 1000, 1500, 2000, 3000, 4500`
+- **Tier III (`103`, R1–R10)**: `150, 225, 300, 1000, 1500, 2000, 3000, 4500, 6000, 7000`
+- **Tier IV (`104`, R1–R12 | R13–R20)**: `150, 225, 300, 1000, 1500, 2000, 3000, 4500, 6000, 7000, 10500, 14000 | 16000, 24000, 32000, 35000, 52500, 70000, 75000, 112500`
+- **Tier V (`105`, R1–R12 | R13–R20)**: `150, 225, 300, 1100, 1650, 2200, 3500, 5250, 7000, 8000, 12000, 16000 | 20000, 30000, 40000, 43000, 64500, 86000, 95000, 142500`
+- **Tier VI (`106` / `x01`, R1–R12 | R13–R22)**: `150, 225, 300, 1100, 1650, 2200, 3500, 5250, 7000, 8000, 12000, 16000 | 20000, 30000, 40000, 43000, 64500, 86000, 95000, 142500, 190000, 210000`
+- **Tier VII (`107` / `x02`, R1–R14 | R15–R24)**: `150, 225, 300, 1100, 1650, 2200, 3500, 5250, 7000, 8000, 12000, 16000, 20000, 30000 | 40000, 43000, 64500, 86000, 95000, 142500, 190000, 210000, 315000, 420000`
+- **Tier VIII (`108` / `x03`, R1–R14 | R15–R24)**: `150, 225, 300, 1500, 2250, 3000, 4000, 6000, 8000, 10000, 15000, 20000, 25000, 37500 | 50000, 60000, 90000, 120000, 110000, 165000, 220000, 230000, 345000, 460000`
+
+*(Note: Tier VIII Round 19 intentionally drops from `120000` to `110000` in the official table.)*
+
+## Verified Edge Rules & Known Lua Quirks
+
+- **Four of a Kind vs. Two Pair**: `HandRecognizer.CheckTwoPair` requires 2 distinct ranks with `count >= 2`, so **Full House** includes Two Pair while **Four of a Kind** does **NOT** include Two Pair (only Three of a Kind and One Pair). The in-game tooltip glossary is wrong.
+- **Unwired higher poker hands**: `CheckFlushFive`, `CheckFlushHouse`, `CheckFiveOfAKind`, and `CheckRoyalFlush` exist in `lc_B_HandRecognizer.lua` but are never called by `DetectPrimaryHand` or `GetAllContainedHandTypes`.
+- **Floor rounding**: `GameManager:PlayCards` applies `math.floor(totalChips × totalMult)`, not nearest-integer rounding.
+- **Deck exhaustion loss**: Losing occurs immediately when `HandsRemaining <= 0` **or** `DeckCards + HandCards <= 0` without meeting `TargetScore`.
+- **CardModify vs. PerCard ordering**: *Horned Crown* (#57) and *Devouring Crown* (#47) execute in `CardModify` **before** `PerCard`, so their left-to-right order determines whether *Horned Crown*'s random Insignias get devoured by *Devouring Crown* immediately.
+- **Sacrifice shatter mid-retrigger**: `GlassCard` sets `IsBroken = true` during `EmitMultContributionSteps`, completes the current trigger's Edition and per-card Joker hooks, skips all remaining retriggers, and moves permanently to `DestructCards` during `EndRound:ReturnCards`.
+- **Interest includes Bind payout**: `CalcBlindReward` calculates `floor((currentMoney + goldCardReward) / MoneyProfit)`, capped at `MoneyPointMax` (`5`). `LuckyCard` money won mid-round is already in `CurrentMoney` and tracked in `CalcBlindIgnoreMoney` to avoid double-counting in the reward screen delta.
+- **Scaling vs. flat tooltip wording**: *Cajoling* (#61), *Complete Set* (#62), and *High Stability* (#71) **permanently accumulate** their bonuses in Lua despite flat-sounding English tooltips.
+- **Known Lua implementation quirks**:
+  - *Double Dealer* (`OneTurnKill`, #55): `OnRoundStart` clears `bAddMoney`, but `OnRoundEnd`/`OnBlindSettle` read/write `AddMoney`, causing the +3 Info payout to persist across subsequent rounds after a non-OTK win.
+  - *Solitary Crown* (`Poor1`, #56): Reads `#gm.PlayedCards` (cumulative prior cards played in the round) instead of `#ctx.playCards`.
+  - *Spy* (`FaceDestruction`, #66): Checks `IsCardConsideredFace` for `Decay`, but counts **any** `IsBroken` (`Sacrifice`) card without checking face.
+  - *Thief* (`CardDestruction`, #65): Assigns `self.Chip` instead of `self.Chips` (score return is still correct; live delta tracking misses it).
+  - *The Benevolent* (`Hologram`, #38): Does **not** implement `SerializeCustomState` / `DeserializeCustomState` (only `21` of the `72` Informant scripts do). On reconnect, `mult_multiplier` is still restored from `JokerMod` (`uint32`, `×1000`), but the `CardsAdded` counter itself is lost, so adding a new card after reconnect recomputes from `CardsAdded = 1` and can overwrite the restored multiplier.
+  - *Wraith* (`lc_B_S_WraithSpectral.lua`): Sets `CurrentMoney = 0` before checking candidate table availability and passes `Type` instead of `ID` to `AddJoker`.
+  - *BlackHole* (`lc_B_S_BlackHoleSpectral.lua`): Loops `for i = 1, #HandLevels` directly, bypassing `UpgradeHand` and `UsedPlanetTypes`.
+  - *ShopManager*: `BuyItem` deducts money before checking `AddJoker` success (no refund on failure) and `RefreshShopManual` does not update `gameManager.ShopRefreshCount`.
+  - *HandLevelMultJoker*: File exists in `lua/logic/` as an incomplete stub unregistered in `JokerTypeToClassMap`.
+  - *Fission (#16) unavailable in normal shops*: Both mixed pools (`10001`/`10601`/`10701`/`10801`) and dedicated Wax Seal pool (`103`) contain only **17** Wax Seals, omitting **Fission**.
+  - *Base reward notation*: `dungeons.json` stores `reward_id = 4` (Tiers I–III) and `3` (Tiers IV–VIII), matching the *"-1"* modifier text; the wiki overview displays `3` as the nominal base.
+  - *Client/server visibility boundary*: All shop drop weights, Edition weights, Fate tag rates, and `ClientSnapshot` protobuf fields are verified from client packages. Only **server-side** `uint32 BaseSeed` generation entropy and any future server hotfix/event toggle for Spectral cards remain outside the client package.
+
+## Docs
+
+- [Rules Overview (EN)](https://scarlet-gambit-wiki.pages.dev/en/): Concise rules summary, scoring order, deck values, turn flow, economy, and editions.
+- [Hands & Lagers (EN)](https://scarlet-gambit-wiki.pages.dev/en/lagers/): All 9 poker hands, official example hands, and Lv.1–Lv.10 Lager Shandy scaling tables.
+- [Informants Index (EN)](https://scarlet-gambit-wiki.pages.dev/en/informants/): Filterable database of all 72 Informants with rarities, effects, suits, and edition pricing.
+- [Wax Seals & Insignia (EN)](https://scarlet-gambit-wiki.pages.dev/en/wax-seals/): Complete list of all 18 Wax Seals and 8 Card Insignia with card previews and prices.
+- [Dungeons & Decks (EN)](https://scarlet-gambit-wiki.pages.dev/en/dungeons/): All 6 character decks, 23 difficulty entries, and interactive 484-round GoalPoint matrix.
+- [Playable Simulator (EN)](https://scarlet-gambit-wiki.pages.dev/en/play/): Browser-based Scarlet Gambit run simulator built on the wiki data.
+
+## Optional
+
+- [Chinese Default Wiki](https://scarlet-gambit-wiki.pages.dev/): Primary Simplified Chinese version of the site (12 locales total: `zh`, `zh-tw`, `en`, `ja`, `ko`, `de`, `es`, `fr`, `id`, `pt`, `ru`, `th`).
+- [Sitemap](https://scarlet-gambit-wiki.pages.dev/sitemap.xml): Full list of localized pages and item detail routes (`/en/informants/<slug>/`, `/en/lagers/<slug>/`, `/en/wax-seals/<slug>/`).
+- [Robots](https://scarlet-gambit-wiki.pages.dev/robots.txt): Crawler directives and sitemap pointer.

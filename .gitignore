@@ -1,0 +1,28 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.ruff_cache/
+
+# Compiled native Rust/PyO3 extensions (build via scripts/build_ext.sh)
+src/scarlet_gambit_ai/_core*.so
+src/scarlet_gambit_ai/_core*.pyd
+src/scarlet_gambit_ai/_core*.dylib
+
+# Virtual environments & Rust build output
+.venv
+/target
+
+# Training outputs, checkpoints, logs (download pretrained weights from GitHub Releases)
+runs/
+
+# Excluded local assets (demo recordings, decompiled client scripts, unused large portraits)
+assets/video.mp4
+assets/lua/
+assets/dungeons/card_back/
+assets/dungeons/portrait/
+assets/dungeons/role/
+assets/dungeons/role_bg/

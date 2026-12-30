@@ -1,0 +1,36 @@
+[project]
+name = "scarlet-gambit-ai"
+version = "0.1.0"
+description = "Rust-accelerated RL + Neural SO-ISMCTS AI engine, live OBS WebUI advisor, and LCG seed cracker for Scarlet Gambit (红藤秘弈)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.13"
+dependencies = ["lightning[extra]", "torch"]
+
+[project.urls]
+Homepage = "https://github.com/MioYiSama/scarlet-gambit-ai"
+Repository = "https://github.com/MioYiSama/scarlet-gambit-ai"
+Releases = "https://github.com/MioYiSama/scarlet-gambit-ai/releases"
+
+[project.scripts]
+scarlet-gambit-ai = "scarlet_gambit_ai:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[[tool.uv.index]]
+name = "pytorch-cu135"
+url = "https://download.pytorch.org/whl/cu135"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu135", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[tool.pyrefly]
+project-includes = [
+    "**/*.py*",
+    "**/*.ipynb",
+]
